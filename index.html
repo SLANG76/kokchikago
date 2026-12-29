@@ -1,34 +1,585 @@
-const STORAGE_KEY = 'secret_santa_data_v1';
+<!-- Основная логика приложения (с поддержкой Firebase Firestore + URL hash) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
-// 1. Функция сохранения списка и пар в браузер
-function saveToStorage(participants, pairs) {
-  const data = {
-    participants: participants, // массив участников [{ name, wish }, ...]
-    pairs: pairs                // объект пар { "Анна": "Дмитрий", ... }
-  };
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-}
+        // ==========================================
+        // СОСТОЯНИЕ ПРИЛОЖЕНИЯ
+        // ==========================================
+        const state = {
+            title: 'Новогодний Тайный Санта',
+            participants: [], // [{ id, name, wishlist }]
+            pairs: {},        // { giverId: receiverId }
+            viewed: {},       // { giverId: true }
+            isDemo: false,
+            gameId: 'SANTA-' + Math.floor(1000 + Math.random() * 9000),
+            showAllPairs: false,
+            db: null,
+            user: null,
+            unsubscribeRoom: null,
+            appId: typeof __app_id !== 'undefined' ? __app_id : 'secret-santa-app'
+        };
 
-// 2. Функция загрузки при открытии/перезагрузке страницы
-function loadFromStorage() {
-  const raw = localStorage.getItem(STORAGE_KEY);
-  if (!raw) {
-    return { participants: [], pairs: null };
-  }
-  try {
-    return JSON.parse(raw);
-  } catch (e) {
-    console.error('Ошибка чтения localStorage:', e);
-    return { participants: [], pairs: null };
-  }
-}
+        const CACHE_PREFIX = 'secret_santa_room_v3_';
 
-// 3. При загрузке страницы восстанавливаем данные
-window.addEventListener('DOMContentLoaded', () => {
-  const saved = loadFromStorage();
-  if (saved.participants.length > 0) {
-    participants = saved.participants;
-    pairs = saved.pairs;
-    renderParticipants(); // перерисовать список на экране
-  }
-});
+        // Демонстрационная игра при первом открытии
+        const DEMO_PARTICIPANTS = [
+            { id: 'd1', name: 'Анна', wishlist: 'Ароматическая свеча с запахом хвои, травяной чай или красивая кружка' },
+            { id: 'd2', name: 'Дмитрий', wishlist: 'Хороший молотый кофе, тёплые шерстяные носки' },
+            { id: 'd3', name: 'Елена', wishlist: 'Книга по саморазвитию или набор уходовой косметики' },
+            { id: 'd4', name: 'Максим', wishlist: 'Настольная игра, термос или вкусный горький шоколад' },
+            { id: 'd5', name: 'Ольга', wishlist: 'Стильный ежедневник на новый год и гелевые ручки' }
+        ];
+
+        // ==========================================
+        // ЛОКАЛЬНЫЙ КЭШ (ЗАЩИТА ОТ СБРОСА)
+        // ==========================================
+        function saveToLocalCache() {
+            try {
+                const payload = {
+                    title: state.title,
+                    participants: state.participants,
+                    pairs: state.pairs,
+                    viewed: state.viewed,
+                    gameId: state.gameId,
+                    isDemo: state.isDemo
+                };
+                localStorage.setItem(CACHE_PREFIX + state.gameId, JSON.stringify(payload));
+                localStorage.setItem(CACHE_PREFIX + 'last_room', state.gameId);
+            } catch (err) {
+                console.warn('Не удалось сохранить в localStorage:', err);
+            }
+        }
+
+        function loadFromLocalCache(roomId) {
+            try {
+                const raw = localStorage.getItem(CACHE_PREFIX + roomId);
+                if (!raw) return false;
+                const data = JSON.parse(raw);
+                if (data && Array.isArray(data.participants)) {
+                    state.title = data.title || 'Новогодний Тайный Санта';
+                    state.participants = data.participants;
+                    state.pairs = data.pairs || {};
+                    state.viewed = data.viewed || {};
+                    state.gameId = data.gameId || roomId;
+                    state.isDemo = !!data.isDemo;
+                    return true;
+                }
+            } catch (err) {
+                console.warn('Ошибка чтения localStorage:', err);
+            }
+            return false;
+        }
+
+        // ==========================================
+        // ИНИЦИАЛИЗАЦИЯ FIREBASE
+        // ==========================================
+        async function initFirebase() {
+            try {
+                if (typeof __firebase_config === 'undefined') {
+                    updateSyncBadge(`Комната: ${state.gameId} (локально)`, 'emerald');
+                    return false;
+                }
+                const firebaseConfig = JSON.parse(__firebase_config);
+                const app = initializeApp(firebaseConfig);
+                const auth = getAuth(app);
+                state.db = getFirestore(app);
+
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    const cred = await signInWithCustomToken(auth, __initial_auth_token);
+                    state.user = cred.user;
+                } else {
+                    const cred = await signInAnonymously(auth);
+                    state.user = cred.user;
+                }
+                updateSyncBadge(`В сети • Комната ${state.gameId}`, 'emerald');
+                return true;
+            } catch (err) {
+                console.error('Ошибка Firebase:', err);
+                updateSyncBadge(`Комната: ${state.gameId} (офлайн)`, 'gold');
+                return false;
+            }
+        }
+
+        function updateSyncBadge(text, color = 'emerald') {
+            const label = document.getElementById('sync-status-text');
+            if (label) label.textContent = text;
+        }
+
+        // Сохранение игры в Firestore + localStorage
+        async function saveToFirestore() {
+            saveToLocalCache();
+            if (!state.db || !state.user) return false;
+            try {
+                updateSyncBadge('Сохранение...', 'gold');
+                const gameRef = doc(state.db, 'artifacts', state.appId, 'public', 'data', 'santa_games', state.gameId);
+                await setDoc(gameRef, {
+                    title: state.title,
+                    participants: state.participants,
+                    pairs: state.pairs,
+                    viewed: state.viewed || {},
+                    updatedAt: Date.now()
+                }, { merge: true });
+                updateSyncBadge(`В сети • Комната ${state.gameId}`, 'emerald');
+                return true;
+            } catch (err) {
+                console.error('Ошибка сохранения в Firestore:', err);
+                updateSyncBadge(`Ошибка облака • ${state.gameId}`, 'gold');
+                return false;
+            }
+        }
+
+        // Подписка на изменения комнаты в реальном времени
+        function subscribeToRoom(roomId) {
+            if (!state.db || !state.user) return;
+            if (state.unsubscribeRoom) {
+                state.unsubscribeRoom();
+                state.unsubscribeRoom = null;
+            }
+
+            const gameRef = doc(state.db, 'artifacts', state.appId, 'public', 'data', 'santa_games', roomId);
+            state.unsubscribeRoom = onSnapshot(
+                gameRef,
+                (snap) => {
+                    if (snap.exists()) {
+                        const data = snap.data();
+                        state.title = data.title || 'Новогодний Тайный Санта';
+                        state.participants = Array.isArray(data.participants) ? data.participants : [];
+                        state.pairs = data.pairs || {};
+                        state.viewed = data.viewed || {};
+                        state.isDemo = false;
+                        state.gameId = roomId;
+                        saveToLocalCache();
+                        renderParticipantUI();
+                        renderOrganizerUI();
+                        updateSyncBadge(`В сети • Комната ${state.gameId}`, 'emerald');
+                    }
+                },
+                (err) => {
+                    console.error('Ошибка подписки Firestore:', err);
+                    updateSyncBadge(`Офлайн • Комната ${state.gameId}`, 'gold');
+                }
+            );
+        }
+
+        // Получение кода комнаты из URL (?room=CODE)
+        function getRoomIdFromUrl() {
+            const params = new URLSearchParams(window.location.search);
+            const room = params.get('room');
+            return room ? room.trim() : null;
+        }
+
+        function buildShareUrl() {
+            const url = new URL(window.location.href);
+            url.searchParams.set('room', state.gameId);
+            url.hash = '';
+            if (Object.keys(state.pairs).length >= 2 && state.participants.length >= 2) {
+                try {
+                    const payload = JSON.stringify({
+                        t: state.title,
+                        p: state.participants,
+                        m: state.pairs,
+                        v: state.viewed || {},
+                        g: state.gameId
+                    });
+                    const base64 = btoa(unescape(encodeURIComponent(payload)));
+                    url.hash = `data=${base64}`;
+                } catch (err) {
+                    // ignore hash fallback errors
+                }
+            }
+            return url.toString();
+        }
+
+        // ==========================================
+        // КОДИРОВАНИЕ / ДЕКОДИРОВАНИЕ В URL HASH
+        // ==========================================
+        function encodeStateToHash() {
+            return buildShareUrl();
+        }
+
+        function loadFromHash() {
+            const hash = window.location.hash;
+            if (!hash || !hash.includes('#data=')) return false;
+            try {
+                const base64 = hash.split('#data=')[1];
+                const json = decodeURIComponent(escape(atob(base64)));
+                const data = JSON.parse(json);
+                if (data && Array.isArray(data.p) && data.m) {
+                    state.title = data.t || 'Новогодний Тайный Санта';
+                    state.participants = data.p;
+                    state.pairs = data.m;
+                    state.viewed = data.v || {};
+                    state.gameId = data.g || getRoomIdFromUrl() || 'SANTA-' + Math.floor(1000 + Math.random() * 9000);
+                    state.isDemo = false;
+                    return true;
+                }
+            } catch (err) {
+                console.error('Не удалось прочитать ссылку игры:', err);
+            }
+            return false;
+        }
+
+        function getRoomCodeFromUrl() {
+        window.handleLookup = function(e) {
+            e.preventDefault();
+            const input = document.getElementById('participant-name-input');
+            const errorBox = document.getElementById('lookup-error');
+            const errorText = document.getElementById('lookup-error-text');
+            const query = normalizeName(input.value);
+
+            errorBox.classList.add('hidden');
+
+            if (!query) {
+                errorText.textContent = 'Пожалуйста, введите ваше имя.';
+                errorBox.classList.remove('hidden');
+                return;
+            }
+
+            const giver = state.participants.find(p => normalizeName(p.name) === query);
+            if (!giver) {
+                errorText.textContent = `Участник «${input.value.trim()}» не найден в списке. Проверьте написание или обратитесь к организатору.`;
+                errorBox.classList.remove('hidden');
+                return;
+            }
+
+            const receiverId = state.pairs[giver.id];
+            const receiver = state.participants.find(p => p.id === receiverId);
+
+            if (!receiver) {
+                errorText.textContent = 'Для вас ещё не назначен получатель. Попросите организатора перезапустить жеребьёвку.';
+                errorBox.classList.remove('hidden');
+                return;
+            }
+
+            // Отмечаем, что участник узнал своего получателя, и синхронизируем
+            if (!state.viewed) state.viewed = {};
+            if (!state.viewed[giver.id]) {
+                state.viewed[giver.id] = true;
+                if (!state.isDemo) {
+                    saveToFirestore();
+                } else {
+                    saveToLocalCache();
+                }
+            }
+
+            // Показываем результат
+            document.getElementById('result-giver-name').textContent = giver.name;
+            document.getElementById('result-receiver-name').textContent = receiver.name;
+
+            const wishBox = document.getElementById('result-wishlist-box');
+            const wishText = document.getElementById('result-wishlist-text');
+            if (receiver.wishlist && receiver.wishlist.trim()) {
+                wishText.textContent = receiver.wishlist.trim();
+                wishBox.classList.remove('hidden');
+            } else {
+                wishBox.classList.add('hidden');
+            }
+
+            document.getElementById('lookup-card').classList.add('hidden');
+            document.getElementById('result-card').classList.remove('hidden');
+
+            // Праздничное конфетти
+            if (typeof confetti === 'function') {
+                confetti({
+                    particleCount: 90,
+                    spread: 75,
+                    origin: { y: 0.6 },
+                    colors: ['#e8c264', '#f5dc99', '#9e1c2b', '#10b981', '#ffffff']
+                });
+            }
+        };
+
+        window.createNewRoom = async function() {
+        window.addParticipant = function(e) {
+            e.preventDefault();
+            const nameInput = document.getElementById('new-name-input');
+            const wishInput = document.getElementById('new-wishlist-input');
+            const name = nameInput.value.trim();
+            const wishlist = wishInput.value.trim();
+
+            if (!name) return;
+
+            // Проверка на дубликат имени
+            const exists = state.participants.some(p => normalizeName(p.name) === normalizeName(name));
+            if (exists) {
+                showToast(`Участник «${name}» уже есть в списке`, 'error');
+                return;
+            }
+
+            state.participants.push({
+                id: 'p_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+                name,
+                wishlist
+            });
+
+            state.isDemo = false;
+            nameInput.value = '';
+            wishInput.value = '';
+            nameInput.focus();
+
+            renderOrganizerUI();
+            renderParticipantUI();
+            saveToFirestore();
+            showToast(`Добавлен участник: ${name}`);
+        };
+
+        window.removeParticipant = function(id) {
+            state.participants = state.participants.filter(p => p.id !== id);
+            if (state.pairs[id]) {
+                state.pairs = {};
+                state.viewed = {};
+            }
+            if (state.viewed && state.viewed[id]) {
+                delete state.viewed[id];
+            }
+            renderOrganizerUI();
+            renderParticipantUI();
+            saveToFirestore();
+        };
+
+        window.generatePairs = async function() {
+            if (state.participants.length < 2) {
+                showToast('Добавьте хотя бы 2 участников для жеребьёвки!', 'error');
+                return;
+            }
+
+            const titleInput = document.getElementById('event-title-input');
+            state.title = titleInput.value.trim() || 'Новогодний Тайный Санта';
+            state.pairs = generateDerangement(state.participants);
+            state.viewed = {};
+            state.isDemo = false;
+            state.showAllPairs = false;
+
+            // Сохраняем в облако и обновляем ссылку с ?room=КОД
+            await saveToFirestore();
+
+            const shareUrl = buildShareUrl();
+            document.getElementById('share-link-input').value = shareUrl;
+            window.history.replaceState(null, '', shareUrl);
+
+            renderOrganizerUI();
+            renderParticipantUI();
+            showToast('Пары успешно сгенерированы! Поделитесь ссылкой с участниками.');
+        };
+
+        window.scheduleMetadataSave = function() {
+            state.title = document.getElementById('event-title-input').value;
+            state.budget = document.getElementById('event-budget-input').value;
+            if (state.saveTimer) clearTimeout(state.saveTimer);
+            state.saveTimer = setTimeout(() => {
+                saveToFirestore();
+            }, 600);
+        };
+
+        window.loadDemoIntoRoom = async function() {
+            state.participants = DEMO_PARTICIPANTS.map(p => ({ ...p }));
+            state.pairs = generateDerangement(state.participants);
+            state.revealedIds = [];
+            state.isDemo = false;
+            await saveToFirestore();
+            renderOrganizerUI();
+            renderParticipantUI();
+            showToast('Демо-пример загружен и сохранён в облако!');
+        };
+
+        // ==========================================
+        // АЛГОРИТМ ЖЕРЕБЬЁВКИ (DERANGEMENT)
+        // ==========================================
+<!-- ... existing code ... -->
+            document.getElementById('lookup-card').classList.add('hidden');
+            document.getElementById('result-card').classList.remove('hidden');
+
+            // Отмечаем в облаке, что участник уже посмотрел своего получателя
+            if (!state.revealedIds.includes(giver.id)) {
+                state.revealedIds.push(giver.id);
+                saveToFirestore();
+            }
+
+            // Праздничное конфетти
+            if (typeof confetti === 'function') {
+<!-- ... existing code ... -->
+            state.isDemo = false;
+            nameInput.value = '';
+            wishInput.value = '';
+            nameInput.focus();
+
+            saveToFirestore();
+            renderOrganizerUI();
+            renderParticipantUI();
+            showToast(`Добавлен участник: ${name}`);
+        };
+
+        window.removeParticipant = function(id) {
+            state.participants = state.participants.filter(p => p.id !== id);
+            state.revealedIds = state.revealedIds.filter(rid => rid !== id);
+            if (state.pairs[id]) {
+                state.pairs = {};
+            }
+            saveToFirestore();
+            renderOrganizerUI();
+            renderParticipantUI();
+        };
+
+        window.generatePairs = async function() {
+            if (state.participants.length < 2) {
+                showToast('Добавьте хотя бы 2 участников для жеребьёвки!', 'error');
+                return;
+            }
+
+            const titleInput = document.getElementById('event-title-input');
+            const budgetInput = document.getElementById('event-budget-input');
+            state.title = titleInput.value.trim() || 'Новогодний Тайный Санта';
+            state.budget = budgetInput.value.trim();
+            state.pairs = generateDerangement(state.participants);
+            state.revealedIds = [];
+            state.isDemo = false;
+            state.showAllPairs = false;
+
+            const shareUrl = getRoomShareUrl(state.roomCode);
+            document.getElementById('share-link-input').value = shareUrl;
+            window.history.replaceState(null, '', shareUrl);
+
+            await saveToFirestore();
+
+            renderOrganizerUI();
+            renderParticipantUI();
+            showToast('Пары сгенерированы и синхронизированы для всех участников!');
+        };
+
+        window.copyShareLink = function() {
+<!-- ... existing code ... -->
+        window.confirmReset = async function() {
+            state.participants = [];
+            state.pairs = {};
+            state.viewed = {};
+            state.isDemo = false;
+            state.showAllPairs = false;
+            await saveToFirestore();
+            const cleanUrl = new URL(window.location.href);
+            cleanUrl.hash = '';
+            cleanUrl.searchParams.set('room', state.gameId);
+            window.history.replaceState(null, '', cleanUrl.toString());
+            closeConfirmReset();
+            renderOrganizerUI();
+            renderParticipantUI();
+            showToast('Игра сброшена. Можете добавить новых участников.');
+        };
+
+        window.fillDemoName = function(name) {
+<!-- ... existing code ... -->
+            const budgetSuffix = state.budget ? ` • ${state.budget}` : '';
+            subtitle.textContent = (state.title
+                ? `${state.title}${budgetSuffix} — узнайте, кому вы подарите праздничное чудо!`
+                : 'Узнайте, кому вы подарите праздничное чудо в этом году!');
+
+            if (!hasGame) {
+<!-- ... existing code ... -->
+        function renderOrganizerUI() {
+            document.getElementById('event-title-input').value = state.title || '';
+            document.getElementById('participant-count-badge').textContent = `Участников: ${state.participants.length}`;
+
+            const listEl = document.getElementById('participants-list');
+            listEl.innerHTML = '';
+
+            if (state.participants.length === 0) {
+                listEl.innerHTML = `<div class="text-center py-6 text-sm text-emerald-200/50">Список пуст. Добавьте первого участника выше 👆</div>`;
+            } else {
+                state.participants.forEach((p, index) => {
+                    const hasViewed = state.viewed && state.viewed[p.id];
+                    const statusBadge = hasViewed
+                        ? `<span class="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-[10px] font-semibold shrink-0">Узнал(а)</span>`
+                        : '';
+                    const row = document.createElement('div');
+                    row.className = 'flex items-start sm:items-center justify-between gap-3 p-3 rounded-xl bg-white/5 border border-white/10';
+                    row.innerHTML = `
+                        <div class="min-w-0 flex-1">
+                            <div class="flex items-center gap-2">
+                                <span class="w-6 h-6 rounded-full bg-gold-500/20 text-gold-300 text-xs font-bold flex items-center justify-center shrink-0">${index + 1}</span>
+                                <span class="font-semibold text-white text-sm truncate">${escapeHtml(p.name)}</span>
+                                ${statusBadge}
+                            </div>
+                            ${p.wishlist ? `<p class="text-xs text-emerald-100/70 mt-1 ml-8 break-words">🎁 ${escapeHtml(p.wishlist)}</p>` : ''}
+                        </div>
+                        <button onclick="removeParticipant('${p.id}')" title="Удалить" class="p-1.5 rounded-lg text-emerald-200/50 hover:text-red-300 hover:bg-white/10 transition shrink-0">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                            </svg>
+                        </button>
+                    `;
+                    listEl.appendChild(row);
+                });
+            }
+
+            const hasPairs = Object.keys(state.pairs).length >= 2 && state.participants.length >= 2;
+            const shareSec = document.getElementById('share-section');
+            const spoilerSec = document.getElementById('spoiler-section');
+
+            if (hasPairs) {
+                shareSec.classList.remove('hidden');
+                spoilerSec.classList.remove('hidden');
+                document.getElementById('share-link-input').value = buildShareUrl();
+            } else {
+                shareSec.classList.add('hidden');
+                spoilerSec.classList.add('hidden');
+            }
+        }
+
+        function renderAllPairs() {
+<!-- ... existing code ... -->
+        async function bootstrap() {
+            startSnowAnimation();
+            await initFirebase();
+
+            const urlRoom = getRoomCodeFromUrl();
+            const initialRoom = urlRoom || generateRoomCode();
+            subscribeToRoom(initialRoom);
+        }
+
+        window.addEventListener('DOMContentLoaded', bootstrap);
+    </script>
+</body>
+</html>
+        // ==========================================
+        // СТАРТ ПРИЛОЖЕНИЯ
+        // ==========================================
+        async function bootstrap() {
+            startSnowAnimation();
+
+            // 1. Определяем код комнаты из URL (?room=...), локального кэша или создаём новый
+            const urlRoomId = getRoomIdFromUrl();
+            const lastRoomId = localStorage.getItem(CACHE_PREFIX + 'last_room');
+            const loadedFromHash = loadFromHash();
+
+            if (!loadedFromHash) {
+                if (urlRoomId) {
+                    state.gameId = urlRoomId;
+                    loadFromLocalCache(urlRoomId);
+                } else if (lastRoomId && loadFromLocalCache(lastRoomId)) {
+                    // Восстановили последнюю комнату из localStorage
+                }
+            }
+
+            // 2. Подключаемся к Firebase и подписываемся на обновления комнаты
+            const connected = await initFirebase();
+            if (connected) {
+                subscribeToRoom(state.gameId);
+            }
+
+            // 3. Если вообще нет данных (новый пользователь без ссылки), показываем демо-игру
+            if (state.participants.length === 0 && !urlRoomId && !loadedFromHash) {
+                state.participants = [...DEMO_PARTICIPANTS];
+                state.pairs = generateDerangement(state.participants);
+                state.viewed = {};
+                state.isDemo = true;
+            }
+
+            renderParticipantUI();
+            renderOrganizerUI();
+        }
+
+        window.addEventListener('DOMContentLoaded', bootstrap);
+    </script>
+</body>
+</html>
